@@ -84,7 +84,7 @@ h1{font-size:34px;color:#ffd84d}h2{font-size:22px}
   <p class="small" id="iosTip" hidden>Para instalar no iPhone: abra no Safari, toque em Compartilhar e depois em "Adicionar à Tela de Início".</p>
   <button class="alt" id="mPhoto">Fotos nos tanques</button>
   <p class="small" id="menuNote">Seu tanque gira sozinho. Segure ANDAR para seguir na direção atual e toque em ATIRAR na hora certa.<br>No computador: ↑ ou W anda, Espaço atira.</p>
-  <button class="alt" id="mSound">Som: ligado</button>
+  <div class="slots"><button class="alt" id="mSound"></button><button class="alt" id="mMusic"></button></div>
   <p class="small">Versão <span id="ver"></span></p>
 </div></div>
 
@@ -240,7 +240,7 @@ function step(dt,inputs){
     for(let k=0;k<2;k++){
       const v=blockAt(b.x,b.y);
       if(v){
-        if(v>0){const i=(b.y/CELL|0)*COLS+(b.x/CELL|0);G.blocks[i]--;ev.push([G.blocks[i]?'wall':'break',b.x,b.y])}
+        if(v>0){const i=(b.y/CELL|0)*COLS+(b.x/CELL|0);G.blocks[i]--;ev.push([G.blocks[i]?'crack':'break',b.x,b.y])}
         else ev.push(['wall',b.x,b.y]);
         return false;
       }
@@ -301,16 +301,106 @@ function bot(dt){
 }
 
 /* ---------- som ---------- */
-let ac,soundOn=true;
-function tone(freq,end,dur,type,vol){
-  if(!ac||!soundOn)return;
-  const o=ac.createOscillator(),g=ac.createGain(),n=ac.currentTime;
-  o.type=type;o.frequency.setValueAtTime(freq,n);o.frequency.exponentialRampToValueAtTime(end,n+dur);
-  g.gain.setValueAtTime(vol,n);g.gain.exponentialRampToValueAtTime(.001,n+dur);
-  o.connect(g).connect(ac.destination);o.start(n);o.stop(n+dur);
+let ac=null,sfxBus,musicBus,noiseBuf,soundOn=true,musicOn=true,nextNote=0,songStep=0;
+try{soundOn=localStorage.getItem('tanques-som')!=='0';musicOn=localStorage.getItem('tanques-musica')!=='0'}catch(e){}
+function audioGraph(ctx){
+  ac=ctx;
+  // volume alto sem estourar: ganho, compressor e um limite suave no fim
+  const lim=ctx.createGain(),comp=ctx.createDynamicsCompressor(),clip=ctx.createWaveShaper();
+  lim.gain.value=1.5;comp.threshold.value=-10;comp.ratio.value=4;comp.attack.value=.002;comp.release.value=.12;
+  clip.curve=Float32Array.from({length:1025},(_,i)=>Math.tanh((i/512-1)*1.3)*.97);
+  lim.connect(comp).connect(clip).connect(ctx.destination);
+  sfxBus=ctx.createGain();musicBus=ctx.createGain();sfxBus.connect(lim);musicBus.connect(lim);
+  noiseBuf=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate);
+  const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  volumes();
 }
-const SOUNDS={shot:[220,50,.15,'square',.12],hit:[120,30,.3,'sawtooth',.25],wall:[90,40,.08,'triangle',.15],break:[300,40,.25,'sawtooth',.12],shield:[900,500,.15,'sine',.12],bonus:[440,1200,.35,'triangle',.2],plane:[110,160,1.2,'sawtooth',.05],boom:[160,20,.9,'sawtooth',.35]};
-function audioStart(){try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch(e){}}
+function volumes(){if(ac){sfxBus.gain.value=soundOn?1.3:0;musicBus.gain.value=musicOn?.16:0}}
+// o navegador só libera som depois de um toque, e pode suspender de novo a qualquer momento
+function audioStart(){
+  try{
+    if(navigator.audioSession)navigator.audioSession.type=soundOn||musicOn?'playback':'ambient'; // iPhone: toca mesmo no silencioso
+    if(!ac)audioGraph(new(window.AudioContext||window.webkitAudioContext)());
+    if(ac.state!=='running')ac.resume().catch(()=>{});
+  }catch(e){}
+}
+for(const n of['pointerup','touchend','click','keydown'])addEventListener(n,audioStart,true);
+document.addEventListener('visibilitychange',()=>{if(ac)(document.hidden?ac.suspend():ac.resume()).catch(()=>{})});
+function env(bus,t,dur,vol){const v=ac.createGain();v.gain.setValueAtTime(vol,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);v.connect(bus);return v}
+function tone(bus,type,f0,f1,t,dur,vol){
+  const o=ac.createOscillator();o.type=type;o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  o.connect(env(bus,t,dur,vol));o.start(t);o.stop(t+dur);
+}
+function noise(bus,type,f0,f1,t,dur,vol){
+  const n=ac.createBufferSource(),f=ac.createBiquadFilter();n.buffer=noiseBuf;
+  f.type=type;f.frequency.setValueAtTime(f0,t);f.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  n.connect(f).connect(env(bus,t,dur,vol));n.start(t,Math.random()*.5);n.stop(t+dur);
+}
+// voz fanhosa (corneta de brinquedo e pato): onda serrilhada, vibrato e filtro nasal
+function kazoo(b,f0,f1,t,dur,vol,nose=1300){
+  const o=ac.createOscillator(),l=ac.createOscillator(),lg=ac.createGain(),f=ac.createBiquadFilter();
+  o.type='sawtooth';o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+Math.min(.05,dur));
+  l.frequency.value=7;lg.gain.value=f1*.018;l.connect(lg).connect(o.frequency);
+  f.type='bandpass';f.frequency.value=nose;f.Q.value=1.2;
+  o.connect(f).connect(env(b,t,dur,vol));
+  for(const n of[o,l]){n.start(t);n.stop(t+dur)}
+}
+function boing(b,t,vol){
+  const o=ac.createOscillator(),l=ac.createOscillator(),g=ac.createGain();
+  o.type='triangle';o.frequency.setValueAtTime(260,t);o.frequency.exponentialRampToValueAtTime(620,t+.5);
+  l.frequency.setValueAtTime(26,t);l.frequency.linearRampToValueAtTime(9,t+.5);g.gain.value=150;l.connect(g).connect(o.frequency);
+  o.connect(env(b,t,.55,vol));for(const n of[o,l]){n.start(t);n.stop(t+.55)}
+}
+const quack=(b,t,vol)=>{kazoo(b,620,380,t,.16,vol,1100);noise(b,'bandpass',1500,900,t,.1,vol*.25)};
+const clang=(b,t,f,dur,vol)=>[1,1.48,2.13,2.9].forEach((m,i)=>tone(b,'triangle',f*m,f*m*.98,t,dur/(1+i*.4),vol/(1+i*.5)));
+// alto-falante de celular quase não reproduz graves: a força dos sons fica acima de 300 Hz
+const SOUNDS={
+  // canhão: estalo, corpo da explosão, coice e eco
+  shot(b,t){noise(b,'highpass',2500,1500,t,.04,1);noise(b,'lowpass',3800,350,t,.32,1.5);tone(b,'square',540,70,t,.2,.6);noise(b,'bandpass',900,500,t+.16,.25,.4)},
+  empty(b,t){tone(b,'square',1500,900,t,.04,.5);tone(b,'square',1100,700,t+.07,.04,.5)},
+  // tiro no tanque: lata amassando e mola
+  hit(b,t){noise(b,'lowpass',5000,500,t,.3,1.1);clang(b,t,430,.5,.4);boing(b,t+.12,.4)},
+  // ricochete em parede indestrutível
+  wall(b,t){noise(b,'bandpass',3500,2000,t,.06,1.6);tone(b,'sine',2600,900,t+.02,.28,.6)},
+  crack(b,t){noise(b,'bandpass',1600,700,t,.14,3);tone(b,'square',520,220,t,.1,.8)},
+  break_crate(b,t){[0,.05,.09,.16,.22].forEach((d,i)=>{noise(b,'bandpass',1500-i*170,600,t+d,.09,1.7);tone(b,'square',rnd(380,720),200,t+d,.05,.4)})},
+  break_bush(b,t){[0,.07,.13,.2,.28].forEach(d=>noise(b,'bandpass',rnd(2800,5000),2200,t+d,.12,1.3));tone(b,'triangle',500,900,t+.1,.12,.4)},
+  break_ice(b,t){noise(b,'highpass',4000,2500,t,.14,1.1);for(let i=0;i<10;i++){const f=rnd(1700,4200);tone(b,'sine',f,f*.97,t+i*.035,.2,.3)}},
+  break_brick(b,t){noise(b,'lowpass',2600,500,t,.25,1.3);[.1,.18,.25,.34,.42].forEach(d=>{noise(b,'bandpass',rnd(700,1300),450,t+d,.09,1.8);tone(b,'triangle',rnd(350,520),180,t+d,.06,.5)})},
+  break_ember(b,t){noise(b,'lowpass',3000,400,t,.3,1.3);noise(b,'highpass',5000,2500,t+.1,.7,.6);[.2,.33,.45].forEach(d=>tone(b,'sine',400,950,t+d,.08,.5))},
+  shield(b,t){boing(b,t,.6);tone(b,'sine',1200,2400,t,.2,.35)},
+  bonus(b,t){[523,659,784,1047,1319].forEach((f,i)=>tone(b,'square',f,f,t+i*.07,.2,.3))},
+  // aviãozinho engasgando
+  plane(b,t){for(let i=0;i<16;i++)tone(b,'sawtooth',i%5===4?250:380+i*6,300,t+i*.085,.07,.35);quack(b,t+1.4,.8)},
+  // explosão final: bum, pedaços caindo e apito descendo
+  boom(b,t){noise(b,'lowpass',6000,300,t,1.4,1.7);tone(b,'sawtooth',500,50,t,.8,.6);noise(b,'bandpass',1200,500,t+.18,.6,1);[.7,.86,1,1.12,1.2].forEach((d,i)=>clang(b,t+d,rnd(500,900),.2,.3-i*.03));tone(b,'sine',1900,380,t+.25,1,.35)},
+  win(b,t){[523,523,523,698,880,784,698,880,1047].forEach((f,i)=>kazoo(b,f*.94,f,t+i*.12,i===8?.6:.16,1))},
+  lose(b,t){[392,370,349].forEach((f,i)=>kazoo(b,f,f*.97,t+i*.3,.28,1,900));kazoo(b,330,300,t+.9,.8,1.1,800);quack(b,t+1.75,1)}
+};
+function play(name){if(ac&&soundOn&&ac.state==='running'&&SOUNDS[name])SOUNDS[name](sfxBus,ac.currentTime)}
+// trilha própria: polca atrapalhada com corneta de brinquedo, tuba, mola e pato. 16 compassos de 8 passos, notas em MIDI
+const LEAD=[72,0,71,72,76,0,72,0, 67,0,66,67,72,0,0,0, 69,70,71,72,74,0,71,0, 72,0,67,0,64,0,0,0,
+  72,0,71,72,76,0,79,0, 81,0,77,0,72,0,69,0, 71,0,74,73,72,71,69,67, 72,0,72,0,60,0,0,0,
+  76,76,0,76,75,76,0,0, 72,72,0,72,71,72,0,0, 77,77,0,77,76,77,0,0, 74,0,0,0,0,0,0,0,
+  79,78,77,76,75,74,73,72, 69,0,72,0,77,0,81,0, 79,0,0,78,79,0,71,0, 72,0,0,0,0,0,0,0];
+const CHORDS=[[48,4],[48,4],[43,4],[48,4],[48,4],[41,4],[43,4],[48,4],[45,3],[45,3],[50,3],[43,4],[48,4],[41,4],[43,4],[48,4]];
+const STEP=.17,hz=m=>440*2**((m-69)/12);
+function songNote(i,t){
+  const b=musicBus,n=LEAD[i],k=i%8,bar=i>>3,[r,third]=CHORDS[bar];
+  if(n)kazoo(b,hz(n)*.93,hz(n),t,STEP*(LEAD[i+1]?1:1.8),1.5);
+  if(k%4===0){const f=hz(k?r-5:r);tone(b,'sawtooth',f*1.06,f,t,.2,.55);tone(b,'square',f*2,f*2,t,.12,.2);tone(b,'sine',260,70,t,.1,.8)}
+  if(k%4===2){for(const m of[12,12+third,19])tone(b,'square',hz(r+m),hz(r+m),t,.09,.16);noise(b,'bandpass',2600,1600,t,.09,.8)}
+  if(k%2)noise(b,'highpass',7000,7000,t,.03,.2);
+  if(bar===3&&k===6||bar===8&&k===6||bar===9&&k===6)clang(b,t,900,.12,.3);
+  if(bar===7&&k===4)boing(b,t,1);
+  if(bar===11&&k===2)tone(b,'sine',500,2300,t,.75,.8);
+  if(bar===15&&(k===2||k===4||k===5))quack(b,t,2);
+}
+setInterval(()=>{
+  if(!ac||ac.state!=='running'||!musicOn)return;
+  const now=ac.currentTime;if(nextNote<now||nextNote>now+1)nextNote=now+.05;
+  while(nextNote<now+.3){songNote(songStep,nextNote);songStep=(songStep+1)%LEAD.length;nextNote+=STEP}
+},80);
 
 /* ---------- fotos dos jogadores ---------- */
 let hudKey='';
@@ -426,11 +516,11 @@ function drawTank(t,n,me){
   if(t.bonus==='shield')disc(g,t.x,t.y,radius(t)+12,'#4fc3f755');
 }
 function addParts(type,x,y){
-  const n={shot:4,wall:5,break:16,hit:16,shield:8,bonus:14,boom:60}[type]||0;
-  const col={shot:'#ffd84d',wall:'#ddd',break:'#c9854a',hit:'#ff5a36',shield:'#4fc3f7',bonus:'#fff176',boom:'#ff8a2a'}[type];
+  const n={shot:4,wall:5,crack:7,break:16,hit:16,shield:8,bonus:14,boom:60}[type]||0;
+  const col={shot:'#ffd84d',wall:'#ddd',crack:'#c9854a',break:'#c9854a',hit:'#ff5a36',shield:'#4fc3f7',bonus:'#fff176',boom:'#ff8a2a'}[type];
   for(let i=0;i<n;i++){const a=rnd(0,6.28),v=rnd(40,type==='boom'?320:180);parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,t:rnd(.2,type==='boom'?1:.45),c:col})}
 }
-function effects(list){for(const[type,x,y]of list){addParts(type,x,y);if(SOUNDS[type])tone(...SOUNDS[type])}}
+function effects(list){for(const[type,x,y]of list){addParts(type,x,y);play(type==='break'?'break_'+MAPS[G.map].soft:type)}}
 function draw(S,me,dt){
   const k=cv.width/W;g.setTransform(k,0,0,k,0,0);
   if(groundMap!==S.map){ground=document.createElement('canvas');ground.width=W;ground.height=H;paintGround(ground.getContext('2d'),S.map);groundMap=S.map}
@@ -481,7 +571,7 @@ $('pips').innerHTML='<i><s></s></i>'.repeat(5);
 const me={m:false,f:0},held={key:false,btn:false};
 let mode=null,myMap=0,endShown=false;
 const playing=()=>G&&!document.querySelector('.ov.on');
-const shoot=()=>{if(playing()){me.f++;if(mode==='guest')sendInput()}};
+const shoot=()=>{if(playing()){if(!G.tanks[mode==='guest'?1:0].ammo&&G.count<=0)play('empty');me.f++;if(mode==='guest')sendInput()}};
 const setMove=()=>{const v=held.key||held.btn;$('bMove').classList.toggle('on',v);if(v!==me.m){me.m=v;if(mode==='guest')sendInput()}};
 $('bMove').addEventListener('pointerdown',e=>{e.preventDefault();e.target.setPointerCapture(e.pointerId);held.btn=true;setMove()});
 for(const n of['pointerup','pointercancel','lostpointercapture'])$('bMove').addEventListener(n,()=>{held.btn=false;setMove()});
@@ -505,6 +595,7 @@ function begin(){
 function toMenu(){disconnect();closeCrop();choosing(false);mode=null;G=null;view=null;show('menu')}
 function finish(winner){
   const mine=mode==='guest'?1:0,won=winner===mine;
+  play(won?'win':'lose');
   setImg($('endFace'),faceOf(winner,mine));
   $('endTitle').textContent=won?'Vitória! 🏆':'Derrota';
   $('endMsg').textContent=mode==='guest'?'Aguarde o dono da sala começar outra partida.':won?'O tanque inimigo foi destruído.':'Seu tanque foi destruído.';
@@ -523,7 +614,11 @@ $('mBot').onclick=()=>{audioStart();mode='bot';show('pick')};
 $('mHost').onclick=()=>{audioStart();mode='host';show('pick')};
 $('mJoin').onclick=()=>{audioStart();$('joinMsg').textContent='Digite o código que aparece no outro aparelho.';$('joinGo').disabled=false;show('join')};
 $('mPhoto').onclick=()=>show('photo');
-$('mSound').onclick=()=>{soundOn=!soundOn;$('mSound').textContent='Som: '+(soundOn?'ligado':'desligado')};
+const soundLabels=()=>{$('mSound').textContent='Efeitos: '+(soundOn?'ligados':'desligados');$('mMusic').textContent='Música: '+(musicOn?'ligada':'desligada');volumes()};
+const keep=(k,v)=>{try{localStorage.setItem(k,v?'1':'0')}catch(e){}};
+$('mSound').onclick=()=>{soundOn=!soundOn;keep('tanques-som',soundOn);soundLabels();play('bonus')};
+$('mMusic').onclick=()=>{musicOn=!musicOn;keep('tanques-musica',musicOn);soundLabels()};
+soundLabels();
 $('again').onclick=begin;
 $('change').onclick=()=>show('pick');
 
